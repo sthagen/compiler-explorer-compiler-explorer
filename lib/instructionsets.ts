@@ -100,6 +100,9 @@ export class InstructionSets {
             ez80: {
                 target: ['ez80'],
             },
+            hexagon: {
+                target: ['hexagon'],
+            },
             hppa: {
                 target: ['hppa'],
             },
@@ -132,6 +135,9 @@ export class InstructionSets {
             },
             sh: {
                 target: ['sh'],
+            },
+            sm83: {
+                target: ['sm83'],
             },
             sparc: {
                 target: ['sparc', 'sparc64'],

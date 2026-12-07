@@ -29,18 +29,21 @@ import {Counter, Histogram} from 'prom-client';
 import {
     CompilationResult,
     FiledataPair,
-    TEMP_STORAGE_TTL_DAYS,
     WEBSOCKET_SIZE_THRESHOLD,
 } from '../../types/compilation/compilation.interfaces.js';
+import {awsCredentials} from '../aws.js';
 import type {BuildSystemDriver} from '../build-systems/index.js';
 import {cmakeBuildSystem, getBuildSystem} from '../build-systems/index.js';
 import {CompilationEnvironment} from '../compilation-env.js';
-import {PersistentEventsSender} from '../execution/events-websocket.js';
+import {frameBytes, PersistentEventsSender, storeInTempCache} from '../execution/events-websocket.js';
 import {CompileHandler} from '../handlers/compile.js';
 import {logger} from '../logger.js';
+import {Graceful} from '../node-graceful.js';
 import {PropertyGetter} from '../properties.interfaces.js';
 import {SentryCapture} from '../sentry.js';
 import {KnownBuildMethod} from '../stats.js';
+import {sleep} from '../utils.js';
+import {withDefaultFilters} from './compilation-request-parser.js';
 
 export type RemoteCompilationRequest = {
     guid: string;
@@ -62,6 +65,8 @@ export type RemoteCompilationRequest = {
     queueTimeMs?: number;
     /** SQS SentTimestamp, so the result sender can tell when the caller stops waiting. */
     sentTimestampMs?: number;
+    /** SQS ApproximateReceiveCount: above 1 means an earlier receive never deleted the message. */
+    receiveCount?: number;
     headers: Record<string, string | string[]>;
     queryStringParameters: Record<string, string>;
 };
@@ -80,6 +85,11 @@ const queueWaitHistogram = new Histogram({
     name: 'ce_sqs_compilation_queue_wait_seconds',
     help: 'Time a compilation request spent in SQS before a worker collected it',
     buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 40, 60],
+});
+
+const skippedCounter = new Counter({
+    name: 'ce_sqs_compilations_skipped_total',
+    help: 'Number of SQS compilation requests dropped because they waited too long in the queue to finish in time',
 });
 
 const sqsCompileCounter = new Counter({
@@ -146,6 +156,15 @@ export function isJsonContentType(contentType: string | string[] | undefined): b
     return value?.split(';')[0].trim().toLowerCase() === 'application/json';
 }
 
+/**
+ * Whether a queued request has waited so long that its requester will give up before it could finish. The queue only
+ * keeps messages for as long as the requester waits, so a worker never sees one that is already past the deadline:
+ * this has to give up while some of the requester's time is still left.
+ */
+export function isTooLateToCompile(msg: RemoteCompilationRequest, nowMs: number, maxQueueWaitMs: number): boolean {
+    return msg.sentTimestampMs !== undefined && nowMs - msg.sentTimestampMs > maxQueueWaitMs;
+}
+
 export class SqsCompilationQueueBase {
     protected sqs: SQS;
     protected s3: S3;
@@ -181,19 +200,29 @@ export class SqsCompilationQueueBase {
             );
         }
 
-        this.sqs = new SQS({region: region});
-        this.s3 = new S3({region: region});
+        this.sqs = new SQS({region: region, credentials: awsCredentials()});
+        this.s3 = new S3({region: region, credentials: awsCredentials()});
     }
 }
 
 export class SqsCompilationWorkerMode extends SqsCompilationQueueBase {
+    private draining = false;
+
+    startDraining() {
+        this.draining = true;
+    }
+
+    isDraining() {
+        return this.draining;
+    }
+
     private async receiveMsg(url: string) {
         try {
             return await this.sqs.receiveMessage({
                 QueueUrl: url,
                 MaxNumberOfMessages: 1,
                 WaitTimeSeconds: 20, // Long polling - wait up to 20 seconds for a message
-                MessageSystemAttributeNames: ['SentTimestamp'],
+                MessageSystemAttributeNames: ['SentTimestamp', 'ApproximateReceiveCount'],
             });
         } catch (e) {
             logger.error(`Error retrieving compilation message from queue with URL: ${url}`);
@@ -246,6 +275,15 @@ export class SqsCompilationWorkerMode extends SqsCompilationQueueBase {
         if (queued_messages.Messages && queued_messages.Messages.length === 1) {
             const queued_message = queued_messages.Messages[0];
 
+            // A long poll that started before shutdown can still be handed a message. Left undeleted it would stay
+            // invisible, and hold up the rest of its FIFO group, until the visibility timeout expires.
+            if (this.draining) {
+                await this.makeVisibleAgain(url, queued_message.ReceiptHandle);
+                return undefined;
+            }
+
+            const receiveCount = queued_message.Attributes?.ApproximateReceiveCount;
+
             try {
                 if (queued_message.Body) {
                     const json = queued_message.Body;
@@ -274,6 +312,7 @@ export class SqsCompilationWorkerMode extends SqsCompilationQueueBase {
                                     compilationRequest.queueTimeMs = queueTimeMs;
                                     compilationRequest.sentTimestampMs = Number.parseInt(sentTimestamp, 10);
                                 }
+                                if (receiveCount) compilationRequest.receiveCount = Number.parseInt(receiveCount, 10);
                                 return compilationRequest;
                             }
                         } catch (s3Error) {
@@ -294,6 +333,7 @@ export class SqsCompilationWorkerMode extends SqsCompilationQueueBase {
                         parsed.queueTimeMs = queueTimeMs;
                         parsed.sentTimestampMs = Number.parseInt(sentTimestamp, 10);
                     }
+                    if (receiveCount) parsed.receiveCount = Number.parseInt(receiveCount, 10);
 
                     return parsed as RemoteCompilationRequest;
                 }
@@ -310,28 +350,21 @@ export class SqsCompilationWorkerMode extends SqsCompilationQueueBase {
 
         return undefined;
     }
-}
 
-/**
- * Puts a value where the router, or a person investigating, can fetch it later. The key is derived
- * from keyFor, so callers naming it differently get a different object. Returns the key it went
- * under, or undefined if it could not be stored.
- */
-async function storeInTempCache(
-    compilationEnvironment: CompilationEnvironment,
-    keyFor: string,
-    value: unknown,
-): Promise<string | undefined> {
-    try {
-        return await compilationEnvironment.tempCachePutWithTTL(
-            keyFor,
-            JSON.stringify(value),
-            TEMP_STORAGE_TTL_DAYS,
-            undefined,
-        );
-    } catch (error) {
-        logger.error(`Failed to store ${keyFor} in the temp cache:`, error);
-        return undefined;
+    private async makeVisibleAgain(url: string, receiptHandle: string | undefined) {
+        if (!receiptHandle) return;
+        try {
+            await this.sqs.changeMessageVisibility({
+                QueueUrl: url,
+                ReceiptHandle: receiptHandle,
+                VisibilityTimeout: 0,
+            });
+            logger.info('Returned a compilation message to the queue while draining');
+        } catch (e) {
+            logger.error(
+                `Failed to return a compilation message to the queue while draining: ${e instanceof Error ? e.message : String(e)}`,
+            );
+        }
     }
 }
 
@@ -351,7 +384,8 @@ export async function sendCompilationResultViaWebsocket(
             execTime: result.execTime !== undefined ? result.execTime : totalTimeMs,
         };
 
-        const resultSize = JSON.stringify(basicResult).length;
+        const resultJson = JSON.stringify(basicResult);
+        const resultSize = frameBytes(resultJson);
 
         let webResult;
         let sentAs: string;
@@ -367,7 +401,7 @@ export async function sendCompilationResultViaWebsocket(
                 const requestKey = await storeInTempCache(
                     compilationEnvironment,
                     `${guid}_faultyrequest`,
-                    request ?? null,
+                    JSON.stringify(request ?? null),
                 );
                 logger.warn(
                     `Sending ${guid} at ${resultSize} bytes with no s3Key, over the ` +
@@ -375,7 +409,7 @@ export async function sendCompilationResultViaWebsocket(
                         (requestKey ? `, request saved at ${requestKey}` : ''),
                 );
             }
-            const s3Key = result.s3Key ?? (await storeInTempCache(compilationEnvironment, guid, basicResult));
+            const s3Key = result.s3Key ?? (await storeInTempCache(compilationEnvironment, guid, resultJson));
             if (s3Key) {
                 webResult = {
                     s3Key: s3Key,
@@ -420,6 +454,7 @@ async function doOneCompilation(
     queue: SqsCompilationWorkerMode,
     compilationEnvironment: CompilationEnvironment,
     persistentSender: PersistentEventsSender,
+    maxQueueWaitMs: number,
 ) {
     if (!persistentSender.isReadyForNewMessages()) {
         logger.debug(
@@ -441,9 +476,20 @@ async function doOneCompilation(
         // nobody collected the message until its requester had already given up.
         const queuedMs = msg.sentTimestampMs === undefined ? undefined : startTime - msg.sentTimestampMs;
         if (queuedMs !== undefined) queueWaitHistogram.observe(queuedMs / 1000);
+        // pop() has already deleted the message, so dropping it here is final. A worker that falls behind would
+        // otherwise spend its time on requests nobody can receive while every newer one waits and is abandoned in turn.
+        if (isTooLateToCompile(msg, startTime, maxQueueWaitMs)) {
+            skippedCounter.inc();
+            logger.info(
+                `Dropping ${compilationType} request ${msg.guid}: queued for ${queuedMs}ms, ` +
+                    `too long to finish before its requester stops waiting`,
+            );
+            return;
+        }
         logger.info(
             `Picked up ${compilationType} request ${msg.guid}` +
-                (queuedMs === undefined ? '' : ` after ${queuedMs}ms queued`),
+                (queuedMs === undefined ? '' : ` after ${queuedMs}ms queued`) +
+                (msg.receiveCount && msg.receiveCount > 1 ? ` (receive #${msg.receiveCount})` : ''),
         );
 
         try {
@@ -473,7 +519,7 @@ async function doOneCompilation(
                 sqsProjectBuildCounter.inc({language: compiler.lang.id, build_system: buildSystem.id});
                 compilationEnvironment.statsNoter.noteCompilation(
                     compiler.getInfo().id,
-                    parsedRequest,
+                    withDefaultFilters(parsedRequest, compiler),
                     files,
                     buildSystem.id,
                 );
@@ -488,7 +534,7 @@ async function doOneCompilation(
                 sqsCompileCounter.inc({language: compiler.lang.id});
                 compilationEnvironment.statsNoter.noteCompilation(
                     compiler.getInfo().id,
-                    parsedRequest,
+                    withDefaultFilters(parsedRequest, compiler),
                     files,
                     KnownBuildMethod.Compile,
                 );
@@ -578,6 +624,7 @@ export function startCompilationWorkerThread(
     const queue = new SqsCompilationWorkerMode(ceProps, awsProps, appArgs);
     const numThreads = ceProps<number>('compilequeue.worker_threads', 2);
     const pollIntervalMs = ceProps<number>('compilequeue.poll_interval_ms', 50);
+    const maxQueueWaitMs = ceProps<number>('compilequeue.max_queue_wait_ms', 45000);
 
     // Create persistent WebSocket sender
     const execqueueEventsUrl = compilationEnvironment.ceProps('execqueue.events_url', '');
@@ -597,30 +644,32 @@ export function startCompilationWorkerThread(
 
     const persistentSender = new PersistentEventsSender(compilationEventsProps);
 
-    // Handle graceful shutdown
-    const shutdown = async () => {
-        logger.info('Shutting down compilation worker - closing persistent WebSocket connection');
-        await persistentSender.close();
-        process.exit(0);
-    };
-
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
-
     logger.info(`Starting ${numThreads} compilation worker threads with ${pollIntervalMs}ms poll interval`);
 
-    for (let i = 0; i < numThreads; i++) {
-        const doCompilationWork = async () => {
+    const runThread = async (startDelayMs: number) => {
+        await sleep(startDelayMs);
+        while (!queue.isDraining()) {
             try {
-                await doOneCompilation(queue, compilationEnvironment, persistentSender);
+                await doOneCompilation(queue, compilationEnvironment, persistentSender, maxQueueWaitMs);
             } catch (error) {
                 logger.error('Error in compilation worker thread:', error);
                 SentryCapture(error, 'compilation worker thread error');
             }
-            setTimeout(doCompilationWork, pollIntervalMs);
-        };
-        setTimeout(doCompilationWork, 1500 + i * 30);
-    }
+            await sleep(pollIntervalMs);
+        }
+    };
+    const threads = Array.from({length: numThreads}, (_, i) => runThread(1500 + i * 30));
+
+    // Exiting with a receive still open can strand a message SQS has already handed to it, which stalls its whole
+    // FIFO group for the visibility timeout. So stop polling, let the open receives and running compilations finish,
+    // and only then close the connection their results go out on. Graceful bounds how long this may take.
+    Graceful.on('exit', async () => {
+        logger.info('Draining compilation worker - finishing open receives and running compilations');
+        queue.startDraining();
+        await Promise.allSettled(threads);
+        logger.info('Compilation worker drained - closing persistent WebSocket connection');
+        await persistentSender.close();
+    });
 
     return () => !persistentSender.hasFailedPermanently();
 }
